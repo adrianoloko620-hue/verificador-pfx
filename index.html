@@ -126,7 +126,9 @@
   .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn-sm.primary:hover { opacity: 0.9; color: #fff; }
   .btn-sm.icon-only { width: 28px; padding: 0; font-size: 14px; flex-shrink: 0; }
-  .btn-sm.sp-sent, :root[data-theme="dark"] .btn-sm.sp-sent { background: #2e7d32; border-color: #2e7d32; color: #fff; }
+  .btn-sm.folder-btn { gap: 6px; }
+  .btn-sm.folder-btn svg { flex-shrink: 0; }
+  .btn-sm.sp-sent,:root[data-theme="dark"] .btn-sm.sp-sent { background: #2e7d32; border-color: #2e7d32; color: #fff; }
   .btn-sm.sp-sent:hover { background: #276b2b; border-color: #276b2b; color: #fff; }
   .clampable { word-break: break-word; }
   .cert-name { font-weight: 600; max-width: 240px; display: inline-block; }
@@ -158,7 +160,6 @@
   .sp-status { font-size: 12px; color: var(--muted); }
   .sp-status:empty { display: none; }
   .sp-status.err { color: var(--red-text); }
-  .sp-status.ok a { color: var(--green-text); font-weight: 500; }
   .copyable { cursor: pointer; border-bottom: 1px dotted transparent; }
   .copyable:hover { border-bottom-color: var(--muted); }
   .copyable.copied { color: var(--accent); border-bottom-color: transparent; }
@@ -211,6 +212,8 @@
 
   <div class="card" id="resultsCard" style="display:none;">
     <div class="results-toolbar">
+      <a class="btn-sm folder-btn" id="openAtivosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados ativos no SharePoint"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Ativos</a>
+      <a class="btn-sm folder-btn" id="openInativosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados inativos no SharePoint"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Inativos</a>
       <button type="button" class="btn-sm" id="exportSheetBtn" disabled>Exportar para planilha</button>
     </div>
     <div class="table-scroll">
@@ -324,6 +327,8 @@ function buildSpFolderUrl(relativeFolder) {
   const fullPath = SP_LIBRARY_PATH + '/' + relativeFolder;
   return 'https://' + SP_SITE_HOST + SP_LIBRARY_PATH + '/Forms/AllItems.aspx?id=' + encodeURIComponent(fullPath);
 }
+document.getElementById('openAtivosBtn').href = buildSpFolderUrl(SP_TARGET_FOLDER);
+document.getElementById('openInativosBtn').href = buildSpFolderUrl(SP_INACTIVE_FOLDER);
 
 let msalInstance = null;
 let currentAccount = null;
@@ -503,18 +508,9 @@ function showSpError(spStatus, stage, err) {
   spStatus.textContent = '✗ Erro ' + stage + ': ' + friendlySpMessage(err);
 }
 
-function showSpSuccess(spStatus, newItem, movedItem, fileName) {
-  const label = movedItem ? 'Antigo movido para Inativos · Novo salvo' : 'Salvo no SharePoint';
-  const ativosUrl = buildSpFolderUrl(SP_TARGET_FOLDER);
-  const ativosTitle = 'Abrir a pasta ATIVOS — ' + fileName;
-  let html = '✓ ' + label + ' — <a href="' + escapeHtml(ativosUrl) + '" title="' + escapeHtml(ativosTitle) + '" target="_blank" rel="noopener noreferrer">Abrir na pasta</a>';
-  if (movedItem) {
-    const inativosUrl = buildSpFolderUrl(SP_INACTIVE_FOLDER);
-    const inativosTitle = 'Abrir a pasta INATIVOS — ' + fileName;
-    html += ' · <a href="' + escapeHtml(inativosUrl) + '" title="' + escapeHtml(inativosTitle) + '" target="_blank" rel="noopener noreferrer">Ver antigo</a>';
-  }
-  spStatus.className = 'sp-status ok';
-  spStatus.innerHTML = html;
+function clearSpStatus(spStatus) {
+  spStatus.className = 'sp-status';
+  spStatus.textContent = '';
 }
 
 async function handleAtivosConflict(file, fileName, spStatus) {
@@ -575,7 +571,7 @@ async function handleAtivosConflict(file, fileName, spStatus) {
     return false;
   }
 
-  showSpSuccess(spStatus, newItem, movedItem, fileName);
+  clearSpStatus(spStatus);
   return true;
 }
 
@@ -936,20 +932,22 @@ function renderRow(row, file, result, password) {
     if (!ensureLoggedInForUpload()) return;
     spUploading = true;
     const wasSent = spSaveBtn.classList.contains('sp-sent');
+    const prevTitle = spSaveBtn.getAttribute('title');
+    let movedOld = false;
     spSaveBtn.disabled = true;
     spSaveBtn.classList.remove('sp-sent');
     spSaveBtn.textContent = 'Enviando…';
-    spStatus.className = 'sp-status';
-    spStatus.textContent = 'Enviando…';
+    clearSpStatus(spStatus);
     const fileName = (renameInput.value.trim() || baseName) + ext;
     let outcome = false; // true = sucesso, false = erro, null = cancelado/redirecionado
     try {
-      const newItem = await uploadToSharePoint(file, fileName, 'fail');
-      showSpSuccess(spStatus, newItem, null, fileName);
+      await uploadToSharePoint(file, fileName, 'fail');
+      clearSpStatus(spStatus);
       outcome = true;
     } catch (err) {
       if (err && err.status === 409) {
         outcome = await handleAtivosConflict(file, fileName, spStatus);
+        movedOld = outcome === true;
       } else {
         showSpError(spStatus, 'ao enviar o certificado', err);
         outcome = false;
@@ -960,6 +958,11 @@ function renderRow(row, file, result, password) {
       const sentNow = outcome === true || (outcome === null && wasSent);
       spSaveBtn.classList.toggle('sp-sent', sentNow);
       spSaveBtn.textContent = sentNow ? '✓ SharePoint' : 'SharePoint';
+      let newTitle = null;
+      if (outcome === true) newTitle = movedOld ? 'Salvo no SharePoint · antigo movido para Inativos' : null;
+      else if (sentNow) newTitle = prevTitle;
+      if (newTitle) spSaveBtn.setAttribute('title', newTitle);
+      else spSaveBtn.removeAttribute('title');
       if (outcome === true && row.isConnected) {
         spSentFiles.add(file);
         updateCounters();
