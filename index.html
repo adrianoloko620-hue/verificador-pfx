@@ -134,6 +134,38 @@
   .btn-sm.icon-only { width: 28px; padding: 0; font-size: 14px; flex-shrink: 0; }
   .btn-sm.sp-sent,:root[data-theme="dark"] .btn-sm.sp-sent { background: #2e7d32; border-color: #2e7d32; color: #fff; }
   .btn-sm.sp-sent:hover { background: #276b2b; border-color: #276b2b; color: #fff; }
+  .btn-sm.primary:disabled:hover { opacity: 0.5; }
+  .btn-sm.is-disabled { opacity: 0.5; pointer-events: none; }
+  tr.sp-failed > td { background: var(--red-bg); }
+  tr.sp-failed > td:first-child { box-shadow: inset 3px 0 0 var(--red-border); }
+  .bulk-summary {
+    font-size: 13px; margin-bottom: 12px; padding: 10px 12px; border-radius: 6px;
+    border: 1px solid var(--border); border-left-width: 3px;
+  }
+  .bulk-summary[hidden] { display: none; }
+  .bulk-summary.ok { background: var(--green-bg); border-color: var(--green-border); color: var(--green-text); font-weight: 500; }
+  .bulk-summary.warn { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber-text); }
+  .bulk-summary-head { font-weight: 600; }
+  .bulk-summary ul { margin: 6px 0 0; padding-left: 20px; max-height: 180px; overflow-y: auto; }
+  .bulk-summary li { margin: 2px 0; word-break: break-word; }
+  .bulk-summary .btn-sm { margin-top: 8px; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 1100;
+    display: flex; align-items: center; justify-content: center; padding: 1rem;
+  }
+  .modal-backdrop[hidden] { display: none; }
+  .modal {
+    background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 12px;
+    padding: 1.5rem; width: min(520px, 100%); max-height: 90vh;
+    display: flex; flex-direction: column; gap: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+  }
+  .modal h2 { font-size: 16px; font-weight: 600; margin: 0; }
+  .modal-list {
+    margin: 0; padding: 8px 12px 8px 28px; font-size: 13px; overflow-y: auto; max-height: 260px; min-height: 0;
+    border: 1px solid var(--border); border-radius: 6px;
+  }
+  .modal-list li { margin: 3px 0; word-break: break-word; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
   .clampable { word-break: break-word; }
   .cert-name { font-weight: 600; max-width: 240px; display: inline-block; }
   .doc-cell { font-variant-numeric: tabular-nums; }
@@ -213,8 +245,10 @@
 
   <div class="card" id="resultsCard" style="display:none;">
     <div class="results-toolbar">
+      <button type="button" class="btn-sm primary" id="bulkSendBtn" disabled>Enviar todos ao SharePoint</button>
       <button type="button" class="btn-sm" id="exportSheetBtn" disabled>Exportar para planilha</button>
     </div>
+    <div class="bulk-summary" id="bulkSummary" role="status" hidden></div>
     <div class="table-scroll">
     <table id="resultsTable">
       <thead>
@@ -239,6 +273,18 @@
   <div class="drag-overlay-text">Solte os certificados aqui</div>
 </div>
 
+<div class="modal-backdrop" id="bulkModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="bulkModalTitle">
+    <h2 id="bulkModalTitle"></h2>
+    <ul class="modal-list" id="bulkModalList"></ul>
+    <div class="modal-actions">
+      <button type="button" class="main" id="bulkModalReplace">Substituir todos</button>
+      <button type="button" class="secondary" id="bulkModalNewOnly">Enviar só os novos</button>
+      <button type="button" class="secondary" id="bulkModalCancel">Cancelar</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const addFilesBtn = document.getElementById('addFilesBtn');
 const fileInput = document.getElementById('fileInput');
@@ -258,6 +304,11 @@ let perFilePwMap = new Map();
 let perFileErrors = new Map();
 let verifiedFiles = new Set();
 let spSentFiles = new Set();
+const rowControllers = new Map(); // <tr> da linha -> controle de envio da linha
+let bulkRunning = false;
+let bulkGeneration = 0; // muda ao clicar em "Limpar", para descartar um lote em andamento
+const bulkSendBtn = document.getElementById('bulkSendBtn');
+const bulkSummary = document.getElementById('bulkSummary');
 
 const countersEl = document.getElementById('counters');
 const resultsToolbar = document.querySelector('.results-toolbar');
@@ -282,6 +333,7 @@ function updateCounters() {
     if (countersEl.parentNode !== firstCard) firstCard.insertBefore(countersEl, perFilePasswords);
     countersEl.classList.add('standalone');
   }
+  updateBulkBtn();
 }
 
 function applyTheme(theme) {
@@ -516,19 +568,27 @@ async function handleAtivosConflict(file, fileName, spStatus) {
     spStatus.textContent = 'Envio cancelado';
     return null;
   }
+  return replaceInAtivos(file, fileName, spStatus);
+}
 
+// Move o arquivo antigo de ATIVOS para INATIVOS e envia o novo (com rollback se o envio falhar).
+// Retorna true (sucesso), false (erro) ou null (redirecionando para login).
+// Se "info" for passado, recebe info.reason com o motivo curto da falha.
+async function replaceInAtivos(file, fileName, spStatus, info) {
+  info = info || {};
   spStatus.className = 'sp-status';
   spStatus.textContent = 'Movendo antigo para Inativos…';
 
   let token, driveId, oldItem, inactiveFolderId;
   try {
     token = await getGraphToken();
-    if (!token) { spStatus.textContent = 'Redirecionando para o login da Microsoft…'; return null; }
+    if (!token) { spStatus.textContent = 'Redirecionando para o login da Microsoft…'; info.reason = 'Redirecionando para o login da Microsoft'; return null; }
     driveId = await resolveSpDriveId(token);
     oldItem = await findSpItemByPath(token, driveId, SP_TARGET_FOLDER + '/' + fileName);
     inactiveFolderId = await resolveInactiveFolderId(token, driveId);
   } catch (err) {
     showSpError(spStatus, 'ao localizar o certificado antigo', err);
+    info.reason = friendlySpMessage(err);
     return false;
   }
 
@@ -547,6 +607,7 @@ async function handleAtivosConflict(file, fileName, spStatus) {
   }
   if (!movedItem) {
     showSpError(spStatus, 'ao mover o certificado antigo para Inativos', moveErr);
+    info.reason = 'Falha ao mover o antigo para Inativos: ' + friendlySpMessage(moveErr);
     return false;
   }
 
@@ -560,9 +621,11 @@ async function handleAtivosConflict(file, fileName, spStatus) {
       const activeFolderId = await resolveActiveFolderId(token, driveId);
       await moveSpItem(token, driveId, movedItem.id, activeFolderId, fileName, 'fail');
       showSpError(spStatus, 'ao enviar o novo certificado (o arquivo antigo foi devolvido para Ativos)', err);
+      info.reason = friendlySpMessage(err) + ' (antigo devolvido para Ativos)';
     } catch (rollbackErr) {
       spStatus.className = 'sp-status err';
       spStatus.textContent = '✗ Erro: falha ao enviar o novo certificado e também ao devolver o antigo para Ativos — verifique a pasta Inativos manualmente. (' + friendlySpMessage(err) + ')';
+      info.reason = 'Falha ao enviar e ao devolver o antigo para Ativos — verifique a pasta Inativos';
     }
     return false;
   }
@@ -570,6 +633,256 @@ async function handleAtivosConflict(file, fileName, spStatus) {
   clearSpStatus(spStatus);
   return true;
 }
+
+// ---------- Envio em lote ----------
+
+function connectedControllers() {
+  return Array.from(resultsBody.querySelectorAll('tr:not(.subrow)'))
+    .map(tr => rowControllers.get(tr))
+    .filter(Boolean);
+}
+
+function bulkPendingControllers() {
+  return connectedControllers().filter(c => !c.isSent() && !c.isBusy());
+}
+
+function plural(n, singular, pluralForm) {
+  return n + ' ' + (n === 1 ? singular : pluralForm);
+}
+
+function updateBulkBtn() {
+  if (bulkRunning) { bulkSendBtn.disabled = true; return; }
+  const n = bulkPendingControllers().length;
+  bulkSendBtn.textContent = 'Enviar todos ao SharePoint';
+  bulkSendBtn.disabled = n === 0;
+  bulkSendBtn.title = n > 0 ? 'Enviar ' + plural(n, 'certificado', 'certificados') : 'Nenhum certificado pendente de envio';
+}
+
+function setBulkRunning(on) {
+  bulkRunning = on;
+  rowControllers.forEach(c => c.setLocked(on));
+  updateBulkBtn();
+}
+
+function hideBulkSummary() {
+  bulkSummary.hidden = true;
+  bulkSummary.className = 'bulk-summary';
+  bulkSummary.innerHTML = '';
+}
+
+function showBulkSummary(sentCount, failed, skipped) {
+  const notSent = failed.concat(skipped);
+  bulkSummary.innerHTML = '';
+  if (notSent.length === 0) {
+    bulkSummary.className = 'bulk-summary ok';
+    bulkSummary.textContent = '✓ ' + sentCount + ' ' + (sentCount === 1 ? 'certificado enviado' : 'certificados enviados') + ' ao SharePoint';
+  } else {
+    bulkSummary.className = 'bulk-summary warn';
+    const head = document.createElement('div');
+    head.className = 'bulk-summary-head';
+    head.textContent = sentCount + ' ' + (sentCount === 1 ? 'enviado' : 'enviados') + ' · ' +
+      notSent.length + ' ' + (notSent.length === 1 ? 'não enviado' : 'não enviados');
+    bulkSummary.appendChild(head);
+    const ul = document.createElement('ul');
+    notSent.forEach(item => {
+      const li = document.createElement('li');
+      li.textContent = item.fileName + ' — ' + item.reason;
+      ul.appendChild(li);
+    });
+    bulkSummary.appendChild(ul);
+    if (failed.length > 0) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn-sm';
+      retryBtn.textContent = 'Tentar novamente os que falharam';
+      retryBtn.addEventListener('click', () => runBulkUpload(failed.map(f => f.ctrl)));
+      bulkSummary.appendChild(retryBtn);
+    }
+  }
+  bulkSummary.hidden = false;
+}
+
+// Janela única de confirmação. Resolve com 'replace', 'new' ou 'cancel'.
+function askBulkConflict(fileNames) {
+  const modal = document.getElementById('bulkModal');
+  const titleEl = document.getElementById('bulkModalTitle');
+  const listEl = document.getElementById('bulkModalList');
+  const replaceBtn = document.getElementById('bulkModalReplace');
+  const newOnlyBtn = document.getElementById('bulkModalNewOnly');
+  const cancelBtn = document.getElementById('bulkModalCancel');
+  const buttons = [replaceBtn, newOnlyBtn, cancelBtn];
+  const n = fileNames.length;
+  titleEl.textContent = n === 1 ? '1 arquivo já existe na pasta ATIVOS' : n + ' arquivos já existem na pasta ATIVOS';
+  listEl.innerHTML = '';
+  fileNames.forEach(name => {
+    const li = document.createElement('li');
+    li.textContent = name;
+    listEl.appendChild(li);
+  });
+  return new Promise(resolve => {
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); done('cancel'); return; }
+      if (e.key === 'Tab') {
+        const idx = buttons.indexOf(document.activeElement);
+        const next = e.shiftKey ? (idx <= 0 ? buttons.length - 1 : idx - 1) : (idx === -1 || idx === buttons.length - 1 ? 0 : idx + 1);
+        e.preventDefault();
+        buttons[next].focus();
+      }
+    }
+    function done(choice) {
+      modal.hidden = true;
+      document.removeEventListener('keydown', onKey, true);
+      buttons.forEach(b => { b.onclick = null; });
+      resolve(choice);
+    }
+    replaceBtn.onclick = () => done('replace');
+    newOnlyBtn.onclick = () => done('new');
+    cancelBtn.onclick = () => done('cancel');
+    document.addEventListener('keydown', onKey, true);
+    modal.hidden = false;
+    cancelBtn.focus();
+  });
+}
+
+// Verifica, com um único token, quais arquivos já existem em ATIVOS.
+async function bulkPrecheck(ctrls) {
+  const token = await getGraphToken();
+  if (!token) return null;
+  const driveId = await resolveSpDriveId(token);
+  const checks = [];
+  for (const ctrl of ctrls) {
+    const fileName = ctrl.getFileName();
+    const check = { ctrl, fileName, exists: false, error: null };
+    try {
+      await findSpItemByPath(token, driveId, SP_TARGET_FOLDER + '/' + fileName);
+      check.exists = true;
+    } catch (err) {
+      if (!(err && err.status === 404)) check.error = err;
+    }
+    checks.push(check);
+  }
+  return checks;
+}
+
+function markSkipped(ctrl) {
+  ctrl.setFailed(false);
+  ctrl.spStatus.className = 'sp-status';
+  ctrl.spStatus.textContent = 'Não enviado: já existe na pasta';
+}
+
+// Envia um certificado do lote, sem perguntar nada. Retorna { status: 'sent'|'failed'|'skipped', reason }.
+async function bulkUploadOne(check, mode) {
+  const { ctrl, fileName, exists } = check;
+  const state = ctrl.begin();
+  let outcome = false, movedOld = false, reason = '', skipped = false;
+  const info = {};
+  if (exists && mode === 'replace') {
+    outcome = await replaceInAtivos(ctrl.file, fileName, ctrl.spStatus, info);
+    movedOld = outcome === true;
+    reason = info.reason;
+  } else {
+    try {
+      await uploadToSharePoint(ctrl.file, fileName, 'fail');
+      clearSpStatus(ctrl.spStatus);
+      outcome = true;
+    } catch (err) {
+      if (err && err.status === 409) {
+        if (mode === 'replace') {
+          outcome = await replaceInAtivos(ctrl.file, fileName, ctrl.spStatus, info);
+          movedOld = outcome === true;
+          reason = info.reason;
+        } else {
+          skipped = true;
+          outcome = null;
+        }
+      } else {
+        showSpError(ctrl.spStatus, 'ao enviar o certificado', err);
+        reason = friendlySpMessage(err);
+        outcome = false;
+      }
+    }
+  }
+  ctrl.finish(state, outcome, movedOld);
+  if (skipped) {
+    markSkipped(ctrl);
+    return { status: 'skipped', reason: 'Ignorado: já existe na pasta' };
+  }
+  if (outcome === true) return { status: 'sent' };
+  ctrl.setFailed(true);
+  return { status: 'failed', reason: reason || 'Falha desconhecida.' };
+}
+
+async function runBulkUpload(candidates) {
+  if (bulkRunning) return;
+  if (!ensureLoggedInForUpload()) return;
+  const ctrls = (candidates || bulkPendingControllers())
+    .filter(c => c.row.isConnected && !c.isSent() && !c.isBusy());
+  if (ctrls.length === 0) { updateBulkBtn(); return; }
+
+  const gen = bulkGeneration;
+  hideBulkSummary();
+  setBulkRunning(true);
+  bulkSendBtn.textContent = 'Verificando arquivos existentes…';
+
+  const failed = [], skipped = [];
+  let sentCount = 0;
+
+  let checks;
+  try {
+    checks = await bulkPrecheck(ctrls);
+  } catch (err) {
+    checks = ctrls.map(ctrl => ({ ctrl, fileName: ctrl.getFileName(), exists: false, error: err }));
+  }
+  if (checks === null) { // redirecionando para o login
+    setBulkRunning(false);
+    return;
+  }
+
+  checks.filter(c => c.error).forEach(c => {
+    if (!c.ctrl.row.isConnected) return;
+    showSpError(c.ctrl.spStatus, 'ao verificar arquivos existentes', c.error);
+    c.ctrl.setFailed(true);
+    failed.push({ ctrl: c.ctrl, fileName: c.fileName, reason: friendlySpMessage(c.error) });
+  });
+
+  const okChecks = checks.filter(c => !c.error);
+  const existing = okChecks.filter(c => c.exists);
+  let mode = 'new';
+  if (existing.length > 0) {
+    mode = await askBulkConflict(existing.map(c => c.fileName));
+    if (mode === 'cancel') {
+      setBulkRunning(false);
+      return;
+    }
+  }
+
+  let toSend = okChecks;
+  if (mode === 'new') {
+    toSend = okChecks.filter(c => !c.exists);
+    existing.forEach(c => {
+      if (!c.ctrl.row.isConnected) return;
+      markSkipped(c.ctrl);
+      skipped.push({ ctrl: c.ctrl, fileName: c.fileName, reason: 'Ignorado: já existe na pasta' });
+    });
+  }
+
+  for (let i = 0; i < toSend.length; i++) {
+    if (gen !== bulkGeneration) break;
+    const check = toSend[i];
+    if (!check.ctrl.row.isConnected) continue;
+    bulkSendBtn.textContent = 'Enviando ' + (i + 1) + ' de ' + toSend.length + '…';
+    const r = await bulkUploadOne(check, mode);
+    if (r.status === 'sent') sentCount++;
+    else if (r.status === 'skipped') skipped.push({ ctrl: check.ctrl, fileName: check.fileName, reason: r.reason });
+    else failed.push({ ctrl: check.ctrl, fileName: check.fileName, reason: r.reason });
+  }
+
+  setBulkRunning(false);
+  if (gen !== bulkGeneration) return;
+  showBulkSummary(sentCount, failed, skipped);
+}
+
+bulkSendBtn.addEventListener('click', () => runBulkUpload());
 
 function copyToClipboard(text, el) {
   if (!text) return;
@@ -741,6 +1054,9 @@ clearBtn.addEventListener('click', () => {
   perFileErrors = new Map();
   verifiedFiles = new Set();
   spSentFiles = new Set();
+  rowControllers.clear();
+  bulkGeneration++;
+  hideBulkSummary();
   renderPerFilePasswords();
   exportSheetBtn.disabled = true;
   updateCounters();
@@ -918,19 +1234,61 @@ function renderRow(row, file, result, password) {
   const spSaveFormsBtn = row.querySelector('.spSaveFormsBtn');
   let spUploading = false;
 
-  async function doSpUpload() {
-    if (spUploading) return;
-    if (!ensureLoggedInForUpload()) return;
+  function setFailed(on) {
+    row.classList.toggle('sp-failed', on);
+    subrow.classList.toggle('sp-failed', on);
+  }
+
+  function setLocked(locked) {
+    spSaveBtn.disabled = locked || spUploading;
+    spSaveFormsBtn.classList.toggle('is-disabled', locked);
+    if (locked) spSaveFormsBtn.setAttribute('aria-disabled', 'true');
+    else spSaveFormsBtn.removeAttribute('aria-disabled');
+  }
+
+  function beginSpUpload() {
+    const state = {
+      wasSent: spSaveBtn.classList.contains('sp-sent'),
+      prevTitle: spSaveBtn.getAttribute('title')
+    };
     spUploading = true;
-    const wasSent = spSaveBtn.classList.contains('sp-sent');
-    const prevTitle = spSaveBtn.getAttribute('title');
-    let movedOld = false;
     spSaveBtn.disabled = true;
     spSaveBtn.classList.remove('sp-sent');
     spSaveBtn.textContent = 'Enviando…';
     clearSpStatus(spStatus);
+    setFailed(false);
+    updateBulkBtn();
+    return state;
+  }
+
+  // outcome: true = sucesso, false = erro, null = cancelado/redirecionado
+  function finishSpUpload(state, outcome, movedOld) {
+    spUploading = false;
+    spSaveBtn.disabled = bulkRunning;
+    const sentNow = outcome === true || (outcome === null && state.wasSent);
+    spSaveBtn.classList.toggle('sp-sent', sentNow);
+    spSaveBtn.textContent = sentNow ? '✓ SharePoint' : 'SharePoint';
+    let newTitle = null;
+    if (outcome === true) newTitle = movedOld ? 'Salvo no SharePoint · antigo movido para Inativos' : null;
+    else if (sentNow) newTitle = state.prevTitle;
+    if (newTitle) spSaveBtn.setAttribute('title', newTitle);
+    else spSaveBtn.removeAttribute('title');
+    if (outcome === true && row.isConnected) {
+      spSentFiles.add(file);
+      updateCounters();
+    }
+    updateBulkBtn();
+  }
+
+  async function doSpUpload(e) {
+    if (bulkRunning) { if (e) e.preventDefault(); return; }
+    if (spUploading) return;
+    if (!ensureLoggedInForUpload()) return;
+    hideBulkSummary();
+    const state = beginSpUpload();
+    let movedOld = false;
     const fileName = (renameInput.value.trim() || baseName) + ext;
-    let outcome = false; // true = sucesso, false = erro, null = cancelado/redirecionado
+    let outcome = false;
     try {
       await uploadToSharePoint(file, fileName, 'fail');
       clearSpStatus(spStatus);
@@ -944,25 +1302,23 @@ function renderRow(row, file, result, password) {
         outcome = false;
       }
     } finally {
-      spUploading = false;
-      spSaveBtn.disabled = false;
-      const sentNow = outcome === true || (outcome === null && wasSent);
-      spSaveBtn.classList.toggle('sp-sent', sentNow);
-      spSaveBtn.textContent = sentNow ? '✓ SharePoint' : 'SharePoint';
-      let newTitle = null;
-      if (outcome === true) newTitle = movedOld ? 'Salvo no SharePoint · antigo movido para Inativos' : null;
-      else if (sentNow) newTitle = prevTitle;
-      if (newTitle) spSaveBtn.setAttribute('title', newTitle);
-      else spSaveBtn.removeAttribute('title');
-      if (outcome === true && row.isConnected) {
-        spSentFiles.add(file);
-        updateCounters();
-      }
+      finishSpUpload(state, outcome, movedOld);
     }
   }
 
   spSaveBtn.addEventListener('click', doSpUpload);
   spSaveFormsBtn.addEventListener('click', doSpUpload);
+
+  rowControllers.set(row, {
+    file, row, subrow, spStatus,
+    getFileName: () => (renameInput.value.trim() || baseName) + ext,
+    isSent: () => spSaveBtn.classList.contains('sp-sent'),
+    isBusy: () => spUploading,
+    begin: beginSpUpload,
+    finish: finishSpUpload,
+    setLocked, setFailed
+  });
+  setLocked(bulkRunning);
 
   const resultEntry = {
     file: filename, titular: titular, documento: documento,
@@ -972,6 +1328,7 @@ function renderRow(row, file, result, password) {
 
   const removeBtn = row.querySelector('.remove-btn');
   removeBtn.addEventListener('click', () => {
+    rowControllers.delete(row);
     subrow.remove();
     row.remove();
     queuedFiles = queuedFiles.filter(f => f !== file);
