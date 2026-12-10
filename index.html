@@ -65,7 +65,7 @@
   }
   .icon-btn:hover { border-color: var(--accent); }
   .toolbar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-  .toolbar-hint { display: block; color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .toolbar #processBtn { margin-left: auto; }
   .pwfield { position: relative; flex: 1; min-width: 0; display: flex; }
   .pwfield input { flex: 1; min-width: 0; padding: 8px 34px 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 14px; }
   .pwtoggle {
@@ -87,6 +87,12 @@
     color: var(--text); font-size: 14px; cursor: pointer;
   }
   button.secondary:disabled { opacity: 0.5; cursor: default; }
+  a.secondary.folder-btn {
+    height: 38px; padding: 0 18px; border-radius: 6px; border: 1px solid var(--border); background: var(--card);
+    color: var(--text); font-size: 14px; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; gap: 8px; white-space: nowrap;
+  }
+  a.secondary.folder-btn svg { flex-shrink: 0; }
   .note {
     font-size: 12.5px; color: var(--muted); margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
   }
@@ -126,8 +132,6 @@
   .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn-sm.primary:hover { opacity: 0.9; color: #fff; }
   .btn-sm.icon-only { width: 28px; padding: 0; font-size: 14px; flex-shrink: 0; }
-  .btn-sm.folder-btn { gap: 6px; }
-  .btn-sm.folder-btn svg { flex-shrink: 0; }
   .btn-sm.sp-sent,:root[data-theme="dark"] .btn-sm.sp-sent { background: #2e7d32; border-color: #2e7d32; color: #fff; }
   .btn-sm.sp-sent:hover { background: #276b2b; border-color: #276b2b; color: #fff; }
   .clampable { word-break: break-word; }
@@ -195,14 +199,11 @@
   <div class="card">
     <div class="toolbar">
       <button type="button" class="secondary" id="addFilesBtn">+ Adicionar certificados</button>
-      <div class="pwfield" id="globalPwWrap">
-        <input type="password" id="globalPw" placeholder="Senha geral (aplicada a todos)">
-        <button type="button" class="pwtoggle" data-target="globalPw" aria-label="Mostrar senha">&#128065;</button>
-      </div>
+      <a class="secondary folder-btn" id="openAtivosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados ativos no SharePoint"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Ativos</a>
+      <a class="secondary folder-btn" id="openInativosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados inativos no SharePoint"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Inativos</a>
       <button class="main" id="processBtn" disabled>Verificar validade</button>
       <button class="secondary" id="clearBtn">Limpar</button>
     </div>
-    <small class="toolbar-hint" id="pwHint">Se algum arquivo tiver senha diferente, você poderá informá-la individualmente depois.</small>
     <div class="counters standalone" id="counters" hidden>
       <span>Adicionados: <span id="countAdded">0</span></span><span class="counter-sep">·</span><span class="counter-sent" id="countSentWrap">Enviados ao SharePoint: <span id="countSent">0</span> de <span id="countTotal">0</span></span>
     </div>
@@ -212,8 +213,6 @@
 
   <div class="card" id="resultsCard" style="display:none;">
     <div class="results-toolbar">
-      <a class="btn-sm folder-btn" id="openAtivosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados ativos no SharePoint"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Ativos</a>
-      <a class="btn-sm folder-btn" id="openInativosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados inativos no SharePoint"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Inativos</a>
       <button type="button" class="btn-sm" id="exportSheetBtn" disabled>Exportar para planilha</button>
     </div>
     <div class="table-scroll">
@@ -248,9 +247,6 @@ const clearBtn = document.getElementById('clearBtn');
 const exportSheetBtn = document.getElementById('exportSheetBtn');
 const resultsCard = document.getElementById('resultsCard');
 const resultsBody = document.getElementById('resultsBody');
-const globalPw = document.getElementById('globalPw');
-const globalPwWrap = document.getElementById('globalPwWrap');
-const pwHint = document.getElementById('pwHint');
 const perFilePasswords = document.getElementById('perFilePasswords');
 const themeToggle = document.getElementById('themeToggle');
 const authArea = document.getElementById('authArea');
@@ -612,10 +608,6 @@ function togglePwVisibility(input, btn) {
   }
 }
 
-document.querySelector('.pwtoggle[data-target="globalPw"]').addEventListener('click', () => {
-  const input = document.getElementById('globalPw');
-  togglePwVisibility(input, document.querySelector('.pwtoggle[data-target="globalPw"]'));
-});
 
 addFilesBtn.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', e => { addFiles(e.target.files); fileInput.value = ''; });
@@ -712,8 +704,7 @@ function appendResultRow(file, result, password) {
 }
 
 async function verifyPendingFile(file) {
-  const individual = perFilePwMap.get(file) || '';
-  const password = individual || globalPw.value || '';
+  const password = perFilePwMap.get(file) || '';
   if (!password) {
     perFileErrors.set(file, 'Informe a senha');
     renderPerFilePasswords();
