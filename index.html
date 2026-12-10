@@ -109,7 +109,12 @@
     cursor: pointer; text-decoration: underline; font-size: inherit; font-family: inherit;
   }
   .linklike:hover { opacity: 0.8; }
-  .results-toolbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
+  .results-toolbar { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-bottom: 12px; }
+  .counters { font-size: 12px; color: var(--muted); margin-right: auto; }
+  .counters[hidden] { display: none; }
+  .counters.standalone { margin-top: 1rem; }
+  .counters .counter-sep { margin: 0 6px; }
+  .counters .counter-sent.done { color: var(--green-text); font-weight: 500; }
   .btn-sm {
     height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border);
     background: var(--card); color: var(--text); font-size: 12.5px; cursor: pointer;
@@ -121,6 +126,8 @@
   .btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn-sm.primary:hover { opacity: 0.9; color: #fff; }
   .btn-sm.icon-only { width: 28px; padding: 0; font-size: 14px; flex-shrink: 0; }
+  .btn-sm.sp-sent, :root[data-theme="dark"] .btn-sm.sp-sent { background: #2e7d32; border-color: #2e7d32; color: #fff; }
+  .btn-sm.sp-sent:hover { background: #276b2b; border-color: #276b2b; color: #fff; }
   .clampable { word-break: break-word; }
   .cert-name { font-weight: 600; max-width: 240px; display: inline-block; }
   .doc-cell { font-variant-numeric: tabular-nums; }
@@ -195,6 +202,9 @@
       <button class="secondary" id="clearBtn">Limpar</button>
     </div>
     <small class="toolbar-hint" id="pwHint">Se algum arquivo tiver senha diferente, você poderá informá-la individualmente depois.</small>
+    <div class="counters standalone" id="counters" hidden>
+      <span>Adicionados: <span id="countAdded">0</span></span><span class="counter-sep">·</span><span class="counter-sent" id="countSentWrap">Enviados ao SharePoint: <span id="countSent">0</span> de <span id="countTotal">0</span></span>
+    </div>
     <div id="perFilePasswords" style="display:none; margin-top: 1rem;"></div>
     <input type="file" id="fileInput" multiple accept=".pfx,.p12">
   </div>
@@ -248,9 +258,31 @@ let lastResults = [];
 let perFilePwMap = new Map();
 let perFileErrors = new Map();
 let verifiedFiles = new Set();
+let spSentFiles = new Set();
+
+const countersEl = document.getElementById('counters');
+const resultsToolbar = document.querySelector('.results-toolbar');
+const firstCard = document.querySelector('.card');
 
 function pendingFiles() {
   return queuedFiles.filter(f => !verifiedFiles.has(f));
+}
+
+function updateCounters() {
+  const total = queuedFiles.length;
+  const sent = queuedFiles.filter(f => spSentFiles.has(f)).length;
+  document.getElementById('countAdded').textContent = total;
+  document.getElementById('countSent').textContent = sent;
+  document.getElementById('countTotal').textContent = total;
+  document.getElementById('countSentWrap').classList.toggle('done', total > 0 && sent === total);
+  countersEl.hidden = total === 0;
+  if (resultsBody.children.length > 0) {
+    if (countersEl.parentNode !== resultsToolbar) resultsToolbar.insertBefore(countersEl, resultsToolbar.firstChild);
+    countersEl.classList.remove('standalone');
+  } else {
+    if (countersEl.parentNode !== firstCard) firstCard.insertBefore(countersEl, perFilePasswords);
+    countersEl.classList.add('standalone');
+  }
 }
 
 function applyTheme(theme) {
@@ -490,7 +522,7 @@ async function handleAtivosConflict(file, fileName, spStatus) {
   if (!confirmed) {
     spStatus.className = 'sp-status';
     spStatus.textContent = 'Envio cancelado';
-    return;
+    return null;
   }
 
   spStatus.className = 'sp-status';
@@ -499,13 +531,13 @@ async function handleAtivosConflict(file, fileName, spStatus) {
   let token, driveId, oldItem, inactiveFolderId;
   try {
     token = await getGraphToken();
-    if (!token) { spStatus.textContent = 'Redirecionando para o login da Microsoft…'; return; }
+    if (!token) { spStatus.textContent = 'Redirecionando para o login da Microsoft…'; return null; }
     driveId = await resolveSpDriveId(token);
     oldItem = await findSpItemByPath(token, driveId, SP_TARGET_FOLDER + '/' + fileName);
     inactiveFolderId = await resolveInactiveFolderId(token, driveId);
   } catch (err) {
     showSpError(spStatus, 'ao localizar o certificado antigo', err);
-    return;
+    return false;
   }
 
   const candidateNames = [fileName, buildInactivatedName(fileName, false), buildInactivatedName(fileName, true)];
@@ -523,7 +555,7 @@ async function handleAtivosConflict(file, fileName, spStatus) {
   }
   if (!movedItem) {
     showSpError(spStatus, 'ao mover o certificado antigo para Inativos', moveErr);
-    return;
+    return false;
   }
 
   spStatus.textContent = 'Enviando novo…';
@@ -540,10 +572,11 @@ async function handleAtivosConflict(file, fileName, spStatus) {
       spStatus.className = 'sp-status err';
       spStatus.textContent = '✗ Erro: falha ao enviar o novo certificado e também ao devolver o antigo para Ativos — verifique a pasta Inativos manualmente. (' + friendlySpMessage(err) + ')';
     }
-    return;
+    return false;
   }
 
   showSpSuccess(spStatus, newItem, movedItem, fileName);
+  return true;
 }
 
 function copyToClipboard(text, el) {
@@ -622,6 +655,7 @@ function addFiles(fileList) {
   queuedFiles = queuedFiles.concat(valid);
   processBtn.disabled = pendingFiles().length === 0;
   renderPerFilePasswords();
+  updateCounters();
   focusPendingField(0);
 }
 
@@ -661,8 +695,10 @@ function renderPerFilePasswords() {
         queuedFiles = queuedFiles.filter(f => f !== file);
         perFilePwMap.delete(file);
         perFileErrors.delete(file);
+        spSentFiles.delete(file);
         processBtn.disabled = pendingFiles().length === 0;
         renderPerFilePasswords();
+        updateCounters();
       });
       perFilePasswords.appendChild(row);
     });
@@ -698,6 +734,7 @@ async function verifyPendingFile(file) {
     exportSheetBtn.disabled = lastResults.length === 0;
     processBtn.disabled = pendingFiles().length === 0;
     renderPerFilePasswords();
+    updateCounters();
   } catch (err) {
     perFileErrors.set(file, 'Senha incorreta');
     perFilePwMap.set(file, '');
@@ -716,8 +753,10 @@ clearBtn.addEventListener('click', () => {
   perFilePwMap = new Map();
   perFileErrors = new Map();
   verifiedFiles = new Set();
+  spSentFiles = new Set();
   renderPerFilePasswords();
   exportSheetBtn.disabled = true;
+  updateCounters();
 });
 
 processBtn.addEventListener('click', async () => {
@@ -896,22 +935,35 @@ function renderRow(row, file, result, password) {
     if (spUploading) return;
     if (!ensureLoggedInForUpload()) return;
     spUploading = true;
+    const wasSent = spSaveBtn.classList.contains('sp-sent');
     spSaveBtn.disabled = true;
+    spSaveBtn.classList.remove('sp-sent');
+    spSaveBtn.textContent = 'Enviando…';
     spStatus.className = 'sp-status';
     spStatus.textContent = 'Enviando…';
     const fileName = (renameInput.value.trim() || baseName) + ext;
+    let outcome = false; // true = sucesso, false = erro, null = cancelado/redirecionado
     try {
       const newItem = await uploadToSharePoint(file, fileName, 'fail');
       showSpSuccess(spStatus, newItem, null, fileName);
+      outcome = true;
     } catch (err) {
       if (err && err.status === 409) {
-        await handleAtivosConflict(file, fileName, spStatus);
+        outcome = await handleAtivosConflict(file, fileName, spStatus);
       } else {
         showSpError(spStatus, 'ao enviar o certificado', err);
+        outcome = false;
       }
     } finally {
       spUploading = false;
       spSaveBtn.disabled = false;
+      const sentNow = outcome === true || (outcome === null && wasSent);
+      spSaveBtn.classList.toggle('sp-sent', sentNow);
+      spSaveBtn.textContent = sentNow ? '✓ SharePoint' : 'SharePoint';
+      if (outcome === true && row.isConnected) {
+        spSentFiles.add(file);
+        updateCounters();
+      }
     }
   }
 
@@ -932,9 +984,11 @@ function renderRow(row, file, result, password) {
     verifiedFiles.delete(file);
     perFilePwMap.delete(file);
     perFileErrors.delete(file);
+    spSentFiles.delete(file);
     lastResults = lastResults.filter(r => r !== resultEntry);
     exportSheetBtn.disabled = lastResults.length === 0;
     if (resultsBody.children.length === 0) resultsCard.style.display = 'none';
+    updateCounters();
   });
 }
 
