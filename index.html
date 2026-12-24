@@ -210,6 +210,10 @@
   .rename-panel input {
     width: 220px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px;
   }
+  .rename-panel input { background: var(--card); color: var(--text); }
+  .rename-status { font-size: 12px; color: var(--muted); word-break: break-word; }
+  .rename-status:empty { display: none; }
+  .subrow:has(.rename-status:not(:empty)) { display: table-row; }
   .rename-panel .ext { font-size: 12px; color: var(--muted); }
   .sp-status { font-size: 12px; color: var(--muted); }
   .sp-status:empty { display: none; }
@@ -1486,7 +1490,7 @@ function renderRow(row, file, result, password) {
         '<button type="button" class="btn-sm spSaveBtn">SharePoint</button>' +
         '<a class="btn-sm formsOnlyLink" href="' + escapeHtml(formsUrl) + '" target="_blank" rel="noopener noreferrer">Forms</a>' +
         '<a class="btn-sm primary spSaveFormsBtn" href="' + escapeHtml(formsUrl) + '" target="_blank" rel="noopener noreferrer">SharePoint + Forms</a>' +
-        '<button type="button" class="btn-sm icon-only renameToggleBtn" title="Renomear e baixar" aria-label="Renomear e baixar">✎</button>' +
+        '<button type="button" class="btn-sm icon-only renameToggleBtn" title="Renomear" aria-label="Renomear">✎</button>' +
       '</div>' +
     '</td>' +
     '<td class="remove-cell">' +
@@ -1503,8 +1507,10 @@ function renderRow(row, file, result, password) {
           '<div class="rename-panel">' +
             '<input type="text" class="renameInput" value="' + escapeHtml(baseName) + '">' +
             '<span class="ext">' + ext + '</span>' +
+            '<button type="button" class="btn-sm primary renameBtn">Renomear</button>' +
             '<button type="button" class="btn-sm downloadBtn">Baixar</button>' +
           '</div>' +
+          '<div class="rename-status" role="status"></div>' +
           '<div class="sp-status"></div>' +
         '</div>' +
       '</td>';
@@ -1513,8 +1519,19 @@ function renderRow(row, file, result, password) {
 
   const renameInput = subrow.querySelector('.renameInput');
   const downloadBtn = subrow.querySelector('.downloadBtn');
+  const renameBtn = subrow.querySelector('.renameBtn');
+  const renameStatus = subrow.querySelector('.rename-status');
+  let sentName = null; // nome com que o arquivo foi salvo no SharePoint
+
+  // Nome em uso, sem extensão repetida nem caracteres que o SharePoint não aceita
+  function currentBaseName() {
+    let name = renameInput.value.trim();
+    if (name.toLowerCase().endsWith(ext.toLowerCase())) name = name.slice(0, -ext.length);
+    return name.replace(/[\\/:*?"<>|]/g, '-').trim() || baseName;
+  }
+  function currentFileName() { return currentBaseName() + ext; }
   downloadBtn.addEventListener('click', () => {
-    const newName = (renameInput.value.trim() || baseName) + ext;
+    const newName = currentFileName();
     const url = URL.createObjectURL(file);
     const a = document.createElement('a');
     a.href = url;
@@ -1526,7 +1543,7 @@ function renderRow(row, file, result, password) {
   const renamePanel = subrow.querySelector('.rename-panel');
   const renameToggleBtn = row.querySelector('.renameToggleBtn');
   renameToggleBtn.addEventListener('click', () => {
-    renamePanel.classList.toggle('open');
+    if (renamePanel.classList.toggle('open')) { renameInput.focus(); renameInput.select(); }
   });
 
   const spStatus = subrow.querySelector('.sp-status');
@@ -1545,7 +1562,13 @@ function renderRow(row, file, result, password) {
     subrow.classList.toggle('sp-failed', on);
   }
 
+  function setRenameLocked(locked) {
+    renameInput.disabled = locked;
+    renameBtn.disabled = locked;
+  }
+
   function setLocked(locked) {
+    setRenameLocked(locked || spUploading);
     spSaveBtn.disabled = locked || spUploading || fromAtivos;
     spSaveFormsBtn.classList.toggle('is-disabled', locked);
     if (locked) spSaveFormsBtn.setAttribute('aria-disabled', 'true');
@@ -1558,6 +1581,8 @@ function renderRow(row, file, result, password) {
       prevTitle: spSaveBtn.getAttribute('title')
     };
     spUploading = true;
+    state.fileName = currentFileName();
+    setRenameLocked(true);
     spSaveBtn.disabled = true;
     spSaveBtn.classList.remove('sp-sent');
     spSaveBtn.textContent = 'Enviando…';
@@ -1570,7 +1595,9 @@ function renderRow(row, file, result, password) {
   // outcome: true = sucesso, false = erro, null = cancelado/redirecionado
   function finishSpUpload(state, outcome, movedOld) {
     spUploading = false;
+    setRenameLocked(bulkRunning);
     spSaveBtn.disabled = bulkRunning;
+    if (outcome === true) sentName = state.fileName;
     const sentNow = outcome === true || (outcome === null && state.wasSent);
     spSaveBtn.classList.toggle('sp-sent', sentNow);
     spSaveBtn.textContent = sentNow ? '✓ SharePoint' : 'SharePoint';
@@ -1593,7 +1620,7 @@ function renderRow(row, file, result, password) {
     hideBulkSummary();
     const state = beginSpUpload();
     let movedOld = false;
-    const fileName = (renameInput.value.trim() || baseName) + ext;
+    const fileName = currentFileName();
     let outcome = false;
     try {
       await uploadToSharePoint(file, fileName, 'fail');
@@ -1617,7 +1644,7 @@ function renderRow(row, file, result, password) {
 
   rowControllers.set(row, {
     file, row, subrow, spStatus,
-    getFileName: () => (renameInput.value.trim() || baseName) + ext,
+    getFileName: currentFileName,
     isSent: () => spSaveBtn.classList.contains('sp-sent'),
     isBusy: () => spUploading,
     begin: beginSpUpload,
@@ -1631,6 +1658,32 @@ function renderRow(row, file, result, password) {
     issuer: result.issuer, validade: dateStr, status: statusText, senha: password
   };
   lastResults.push(resultEntry);
+
+  // O novo nome vale para o envio, o Forms e a planilha exportada
+  function syncName() {
+    const url = buildFormsUrl({ baseName: currentBaseName(), documento, validade: dateStr, senha: password });
+    row.querySelector('.formsOnlyLink').href = url;
+    spSaveFormsBtn.href = url;
+    resultEntry.file = currentFileName();
+  }
+  function applyRename() {
+    renameInput.value = currentBaseName();
+    syncName();
+    const name = currentFileName();
+    renameStatus.textContent = name === filename ? '' : 'Nome do arquivo: ' + name;
+    if (sentName && sentName !== name) {
+      renameStatus.textContent = 'Nome do arquivo: ' + name + ' · no SharePoint ele continua como "' + sentName + '"';
+    } else if (fromAtivos && name !== filename) {
+      renameStatus.textContent += ' · na pasta ATIVOS ele continua como "' + filename + '"';
+    }
+    renamePanel.classList.remove('open');
+    renameToggleBtn.focus();
+  }
+  renameInput.addEventListener('input', syncName);
+  renameInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); applyRename(); }
+  });
+  renameBtn.addEventListener('click', applyRename);
 
   const removeBtn = row.querySelector('.remove-btn');
   removeBtn.addEventListener('click', () => {
