@@ -8,6 +8,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/forge/1.3.1/forge.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.30.0/lib/msal-browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" integrity="sha512-XMVd28F1oH/O71fzwBnV7HucLxVwtxf26XV8P4wPk26EDxuGZ91N8bsOttmnomcCD3CS5ZMRL50H0GgOHvegtg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
   :root {
     --bg: #f5f5f4;
@@ -166,6 +167,23 @@
   }
   .modal-list li { margin: 3px 0; word-break: break-word; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .modal.dl-modal { width: min(680px, 100%); }
+  .dl-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  .dl-controls select, .dl-controls input {
+    height: 36px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px;
+    background: var(--card); color: var(--text); font-family: inherit;
+  }
+  .dl-controls input { flex: 1; min-width: 180px; }
+  .dl-list { border: 1px solid var(--border); border-radius: 6px; overflow-y: auto; height: 320px; min-height: 0; font-size: 13px; }
+  .dl-item { display: flex; align-items: flex-start; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .dl-item:last-child { border-bottom: none; }
+  .dl-item:hover { background: var(--accent-soft); }
+  .dl-item input { margin: 2px 0 0; flex-shrink: 0; }
+  .dl-name { flex: 1; min-width: 0; word-break: break-word; }
+  .dl-date { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .dl-empty { padding: 16px 12px; color: var(--muted); }
+  .dl-status { font-size: 12.5px; color: var(--muted); min-height: 18px; word-break: break-word; }
+  .dl-status.err { color: var(--red-text); }
   .clampable { word-break: break-word; }
   .cert-name { font-weight: 600; max-width: 240px; display: inline-block; }
   .doc-cell { font-variant-numeric: tabular-nums; }
@@ -233,6 +251,7 @@
       <button type="button" class="secondary" id="addFilesBtn">+ Adicionar certificados</button>
       <a class="secondary folder-btn" id="openAtivosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados ativos no SharePoint"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Ativos</a>
       <a class="secondary folder-btn" id="openInativosBtn" target="_blank" rel="noopener noreferrer" title="Abrir pasta de certificados inativos no SharePoint"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M1.5 3.5h4.5l1.5 1.5h7v8h-13z"/></svg>Inativos</a>
+      <button type="button" class="secondary" id="openDownloadBtn">Baixar certificados</button>
       <button class="main" id="processBtn" disabled>Verificar validade</button>
       <button class="secondary" id="clearBtn">Limpar</button>
     </div>
@@ -285,6 +304,26 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="dlModal" hidden>
+  <div class="modal dl-modal" role="dialog" aria-modal="true" aria-labelledby="dlModalTitle">
+    <h2 id="dlModalTitle">Baixar certificados do SharePoint</h2>
+    <div class="dl-controls">
+      <select id="dlFolder" aria-label="Pasta">
+        <option value="ativos">Ativos</option>
+        <option value="inativos">Inativos</option>
+      </select>
+      <input type="search" id="dlSearch" placeholder="Buscar pelo nome do arquivo" aria-label="Buscar pelo nome do arquivo" autocomplete="off">
+    </div>
+    <div class="dl-list" id="dlList"></div>
+    <div class="dl-status" id="dlStatus" role="status"></div>
+    <div class="modal-actions">
+      <button type="button" class="main" id="dlDownloadBtn" disabled>Baixar</button>
+      <button type="button" class="secondary" id="dlLoadBtn" disabled>Carregar no verificador</button>
+      <button type="button" class="secondary" id="dlCloseBtn">Fechar</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const addFilesBtn = document.getElementById('addFilesBtn');
 const fileInput = document.getElementById('fileInput');
@@ -304,6 +343,7 @@ let perFilePwMap = new Map();
 let perFileErrors = new Map();
 let verifiedFiles = new Set();
 let spSentFiles = new Set();
+let spOriginFiles = new Map(); // arquivo carregado do SharePoint -> { id, folder }
 const rowControllers = new Map(); // <tr> da linha -> controle de envio da linha
 let bulkRunning = false;
 let bulkGeneration = 0; // muda ao clicar em "Limpar", para descartar um lote em andamento
@@ -318,13 +358,19 @@ function pendingFiles() {
   return queuedFiles.filter(f => !verifiedFiles.has(f));
 }
 
+function isFromAtivos(file) {
+  const origin = spOriginFiles.get(file);
+  return !!origin && origin.folder === 'ativos';
+}
+
 function updateCounters() {
   const total = queuedFiles.length;
+  const sendable = queuedFiles.filter(f => !isFromAtivos(f)).length; // os que vieram de ATIVOS não precisam ser enviados
   const sent = queuedFiles.filter(f => spSentFiles.has(f)).length;
   document.getElementById('countAdded').textContent = total;
   document.getElementById('countSent').textContent = sent;
-  document.getElementById('countTotal').textContent = total;
-  document.getElementById('countSentWrap').classList.toggle('done', total > 0 && sent === total);
+  document.getElementById('countTotal').textContent = sendable;
+  document.getElementById('countSentWrap').classList.toggle('done', sendable > 0 && sent === sendable);
   countersEl.hidden = total === 0;
   if (resultsBody.children.length > 0) {
     if (countersEl.parentNode !== resultsToolbar) resultsToolbar.insertBefore(countersEl, resultsToolbar.firstChild);
@@ -643,7 +689,7 @@ function connectedControllers() {
 }
 
 function bulkPendingControllers() {
-  return connectedControllers().filter(c => !c.isSent() && !c.isBusy());
+  return connectedControllers().filter(c => !c.isSent() && !c.isBusy() && !isFromAtivos(c.file));
 }
 
 function plural(n, singular, pluralForm) {
@@ -661,6 +707,7 @@ function updateBulkBtn() {
 function setBulkRunning(on) {
   bulkRunning = on;
   rowControllers.forEach(c => c.setLocked(on));
+  document.getElementById('openDownloadBtn').disabled = on;
   updateBulkBtn();
 }
 
@@ -816,7 +863,7 @@ async function runBulkUpload(candidates) {
   if (bulkRunning) return;
   if (!ensureLoggedInForUpload()) return;
   const ctrls = (candidates || bulkPendingControllers())
-    .filter(c => c.row.isConnected && !c.isSent() && !c.isBusy());
+    .filter(c => c.row.isConnected && !c.isSent() && !c.isBusy() && !isFromAtivos(c.file));
   if (ctrls.length === 0) { updateBulkBtn(); return; }
 
   const gen = bulkGeneration;
@@ -883,6 +930,257 @@ async function runBulkUpload(candidates) {
 }
 
 bulkSendBtn.addEventListener('click', () => runBulkUpload());
+
+// ---------- Baixar certificados do SharePoint ----------
+
+const openDownloadBtn = document.getElementById('openDownloadBtn');
+const dlModal = document.getElementById('dlModal');
+const dlFolder = document.getElementById('dlFolder');
+const dlSearch = document.getElementById('dlSearch');
+const dlList = document.getElementById('dlList');
+const dlStatus = document.getElementById('dlStatus');
+const dlDownloadBtn = document.getElementById('dlDownloadBtn');
+const dlLoadBtn = document.getElementById('dlLoadBtn');
+const dlCloseBtn = document.getElementById('dlCloseBtn');
+
+let dlItems = [];
+let dlSelected = new Set(); // ids marcados
+let dlBusy = false;
+let dlGeneration = 0; // muda ao fechar a janela ou trocar de pasta, para descartar respostas antigas
+
+function setDlStatus(text, isError) {
+  dlStatus.className = 'dl-status' + (isError ? ' err' : '');
+  dlStatus.textContent = text;
+}
+
+function updateDlButtons() {
+  const n = dlSelected.size;
+  dlDownloadBtn.disabled = dlBusy || n === 0;
+  dlLoadBtn.disabled = dlBusy || n === 0;
+  dlDownloadBtn.textContent = n === 0 ? 'Baixar' : n === 1 ? 'Baixar 1 arquivo' : 'Baixar ' + n + ' em .zip';
+}
+
+function setDlBusy(on) {
+  dlBusy = on;
+  dlFolder.disabled = on;
+  dlSearch.disabled = on;
+  dlList.querySelectorAll('input').forEach(i => { i.disabled = on; });
+  updateDlButtons();
+}
+
+function normalizeSearch(text) {
+  return String(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+function matchesDlSearch(name, query) {
+  const q = normalizeSearch(query);
+  if (!q || normalizeSearch(name).includes(q)) return true;
+  // CPF/CNPJ: compara só os números, com ou sem pontuação
+  return /^[\d.\/\s-]+$/.test(q) && /\d/.test(q) && name.replace(/\D/g, '').includes(q.replace(/\D/g, ''));
+}
+
+function renderDlList() {
+  dlList.innerHTML = '';
+  const visible = dlItems.filter(item => matchesDlSearch(item.name, dlSearch.value));
+  if (visible.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'dl-empty';
+    empty.textContent = dlItems.length === 0 ? 'Nenhum certificado nesta pasta.' : 'Nenhum certificado encontrado na busca.';
+    dlList.appendChild(empty);
+    return;
+  }
+  visible.forEach(item => {
+    const label = document.createElement('label');
+    label.className = 'dl-item';
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.checked = dlSelected.has(item.id);
+    check.disabled = dlBusy;
+    check.addEventListener('change', () => {
+      if (check.checked) dlSelected.add(item.id);
+      else dlSelected.delete(item.id);
+      updateDlButtons();
+    });
+    const name = document.createElement('span');
+    name.className = 'dl-name';
+    name.textContent = item.name;
+    const date = document.createElement('span');
+    date.className = 'dl-date';
+    date.title = 'Modificado em';
+    date.textContent = item.lastModifiedDateTime ? formatDate(new Date(item.lastModifiedDateTime)) : '';
+    label.append(check, name, date);
+    dlList.appendChild(label);
+  });
+}
+
+async function listSpFolder(folderPath) {
+  const token = await getGraphToken();
+  if (!token) return null;
+  const driveId = await resolveSpDriveId(token);
+  const encodedPath = folderPath.split('/').map(encodeURIComponent).join('/');
+  let url = 'https://graph.microsoft.com/v1.0/drives/' + driveId + '/root:/' + encodedPath +
+    ':/children?$top=200&$select=id,name,lastModifiedDateTime,file,folder';
+  let all = [];
+  while (url) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) throw await graphErrorFromResponse(res);
+    const page = await res.json();
+    all = all.concat(page.value || []);
+    url = page['@odata.nextLink'] || null;
+  }
+  return all;
+}
+
+async function loadDlFolder() {
+  const gen = ++dlGeneration;
+  dlItems = [];
+  dlSelected.clear();
+  updateDlButtons();
+  dlList.innerHTML = '<div class="dl-empty">Carregando lista…</div>';
+  setDlStatus('');
+  try {
+    const all = await listSpFolder(dlFolder.value === 'inativos' ? SP_INACTIVE_FOLDER : SP_TARGET_FOLDER);
+    if (gen !== dlGeneration) return;
+    if (all === null) { setDlStatus('Redirecionando para o login da Microsoft…'); return; }
+    dlItems = all.filter(i => i.file && /\.(pfx|p12)$/i.test(i.name))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    const subfolders = all.filter(i => i.folder).length;
+    renderDlList();
+    setDlStatus(plural(dlItems.length, 'certificado', 'certificados') + ' na pasta' +
+      (subfolders > 0 ? ' · ' + plural(subfolders, 'subpasta não listada', 'subpastas não listadas') : ''));
+  } catch (err) {
+    if (gen !== dlGeneration) return;
+    dlList.innerHTML = '';
+    setDlStatus('✗ Erro ao listar a pasta: ' + friendlySpMessage(err), true);
+  }
+}
+
+async function fetchSpFile(item) {
+  const token = await getGraphToken();
+  if (!token) throw new Error('Redirecionando para o login da Microsoft…');
+  const driveId = await resolveSpDriveId(token);
+  // O link temporário é pedido na hora do download porque expira; ele não aceita o cabeçalho de login.
+  const res = await fetch('https://graph.microsoft.com/v1.0/drives/' + driveId + '/items/' + encodeURIComponent(item.id), {
+    headers: { Authorization: 'Bearer ' + token }
+  });
+  if (!res.ok) throw await graphErrorFromResponse(res);
+  const downloadUrl = (await res.json())['@microsoft.graph.downloadUrl'];
+  if (!downloadUrl) throw new Error('O SharePoint não liberou o download deste arquivo.');
+  const fileRes = await fetch(downloadUrl);
+  if (!fileRes.ok) throw new Error('Falha ao baixar (HTTP ' + fileRes.status + ').');
+  return new File([await fileRes.blob()], item.name, { type: 'application/x-pkcs12' });
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+// Busca os arquivos marcados. Retorna null se a janela foi fechada no meio.
+async function fetchDlItems(items) {
+  const gen = dlGeneration;
+  const ok = [], failed = [];
+  for (let i = 0; i < items.length; i++) {
+    setDlStatus('Baixando ' + (i + 1) + ' de ' + items.length + '…');
+    try {
+      ok.push({ item: items[i], file: await fetchSpFile(items[i]) });
+    } catch (err) {
+      failed.push(items[i].name + ' — ' + friendlySpMessage(err));
+    }
+    if (gen !== dlGeneration) return null;
+  }
+  return { ok, failed };
+}
+
+async function runDl(action) {
+  const items = dlItems.filter(i => dlSelected.has(i.id));
+  if (dlBusy || items.length === 0) return;
+  const gen = dlGeneration;
+  setDlBusy(true);
+  try {
+    const result = await fetchDlItems(items);
+    if (!result) return;
+    const done = result.ok.length > 0 ? await action(result.ok, items.length) : '';
+    if (gen !== dlGeneration) return;
+    const parts = [];
+    if (done) parts.push('✓ ' + done);
+    if (result.failed.length > 0) parts.push('✗ ' + plural(result.failed.length, 'falhou', 'falharam') + ': ' + result.failed.join('; '));
+    setDlStatus(parts.join(' · '), result.failed.length > 0);
+  } catch (err) {
+    if (gen === dlGeneration) setDlStatus('✗ Erro: ' + friendlySpMessage(err), true);
+  } finally {
+    if (gen === dlGeneration) setDlBusy(false);
+  }
+}
+
+dlDownloadBtn.addEventListener('click', () => runDl(async (ok, requested) => {
+  if (requested === 1) {
+    saveBlob(ok[0].file, ok[0].file.name);
+    return '1 certificado baixado';
+  }
+  const gen = dlGeneration;
+  const zip = new JSZip();
+  ok.forEach(({ file }) => zip.file(file.name, file));
+  const blob = await zip.generateAsync({ type: 'blob' });
+  if (gen !== dlGeneration) return '';
+  saveBlob(blob, 'certificados_' + dlFolder.value + '_' + formatDate(new Date()).replace(/\//g, '-') + '.zip');
+  return plural(ok.length, 'certificado baixado', 'certificados baixados') + ' em .zip';
+}));
+
+dlLoadBtn.addEventListener('click', () => runDl(async (ok, requested) => {
+  const loadedIds = new Set(queuedFiles.map(f => spOriginFiles.get(f)).filter(Boolean).map(o => o.id));
+  const fresh = ok.filter(({ item }) => !loadedIds.has(item.id));
+  fresh.forEach(({ item, file }) => spOriginFiles.set(file, { id: item.id, folder: dlFolder.value }));
+  if (fresh.length > 0) addFiles(fresh.map(f => f.file));
+  const repeated = ok.length - fresh.length;
+  if (fresh.length === requested) { closeDlModal(); return ''; } // tudo certo: volta para digitar as senhas
+  dlCloseBtn.focus();
+  dlSelected.clear();
+  renderDlList();
+  return plural(fresh.length, 'certificado carregado', 'certificados carregados') + ' no verificador' +
+    (repeated > 0 ? ' (' + plural(repeated, 'já estava', 'já estavam') + ' na lista)' : '');
+}));
+
+function onDlKey(e) {
+  if (e.key === 'Escape') { e.preventDefault(); closeDlModal(); return; }
+  if (e.key !== 'Tab') return;
+  const focusable = Array.from(dlModal.querySelectorAll('select, input, button')).filter(el => !el.disabled);
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (!dlModal.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
+
+function closeDlModal() {
+  dlGeneration++;
+  dlItems = [];
+  dlSelected.clear();
+  setDlBusy(false);
+  dlModal.hidden = true;
+  document.removeEventListener('keydown', onDlKey, true);
+  if (pendingFiles().length > 0) focusPendingField(0);
+  else openDownloadBtn.focus();
+}
+
+openDownloadBtn.addEventListener('click', () => {
+  if (!currentAccount) {
+    alert('Para baixar certificados, clique em "Entrar com Microsoft" no topo da página.\n\nO login recarrega a página e limpa os certificados já carregados.');
+    return;
+  }
+  dlFolder.value = 'ativos';
+  dlSearch.value = '';
+  dlModal.hidden = false;
+  document.addEventListener('keydown', onDlKey, true);
+  dlSearch.focus();
+  loadDlFolder();
+});
+dlCloseBtn.addEventListener('click', closeDlModal);
+dlFolder.addEventListener('change', loadDlFolder);
+dlSearch.addEventListener('input', () => { if (dlItems.length > 0) renderDlList(); });
 
 function copyToClipboard(text, el) {
   if (!text) return;
@@ -997,6 +1295,7 @@ function renderPerFilePasswords() {
         perFilePwMap.delete(file);
         perFileErrors.delete(file);
         spSentFiles.delete(file);
+        spOriginFiles.delete(file);
         processBtn.disabled = pendingFiles().length === 0;
         renderPerFilePasswords();
         updateCounters();
@@ -1054,6 +1353,7 @@ clearBtn.addEventListener('click', () => {
   perFileErrors = new Map();
   verifiedFiles = new Set();
   spSentFiles = new Set();
+  spOriginFiles = new Map();
   rowControllers.clear();
   bulkGeneration++;
   hideBulkSummary();
@@ -1233,6 +1533,12 @@ function renderRow(row, file, result, password) {
   const spSaveBtn = row.querySelector('.spSaveBtn');
   const spSaveFormsBtn = row.querySelector('.spSaveFormsBtn');
   let spUploading = false;
+  const fromAtivos = isFromAtivos(file); // já está em ATIVOS: reenviar só moveria o original para INATIVOS
+  if (fromAtivos) {
+    spSaveBtn.textContent = 'Já em Ativos';
+    spSaveBtn.title = 'Este certificado foi carregado da pasta ATIVOS';
+    spSaveFormsBtn.style.display = 'none';
+  }
 
   function setFailed(on) {
     row.classList.toggle('sp-failed', on);
@@ -1240,7 +1546,7 @@ function renderRow(row, file, result, password) {
   }
 
   function setLocked(locked) {
-    spSaveBtn.disabled = locked || spUploading;
+    spSaveBtn.disabled = locked || spUploading || fromAtivos;
     spSaveFormsBtn.classList.toggle('is-disabled', locked);
     if (locked) spSaveFormsBtn.setAttribute('aria-disabled', 'true');
     else spSaveFormsBtn.removeAttribute('aria-disabled');
@@ -1281,7 +1587,7 @@ function renderRow(row, file, result, password) {
   }
 
   async function doSpUpload(e) {
-    if (bulkRunning) { if (e) e.preventDefault(); return; }
+    if (bulkRunning || fromAtivos) { if (e) e.preventDefault(); return; }
     if (spUploading) return;
     if (!ensureLoggedInForUpload()) return;
     hideBulkSummary();
@@ -1336,6 +1642,7 @@ function renderRow(row, file, result, password) {
     perFilePwMap.delete(file);
     perFileErrors.delete(file);
     spSentFiles.delete(file);
+    spOriginFiles.delete(file);
     lastResults = lastResults.filter(r => r !== resultEntry);
     exportSheetBtn.disabled = lastResults.length === 0;
     if (resultsBody.children.length === 0) resultsCard.style.display = 'none';
